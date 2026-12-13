@@ -79,18 +79,19 @@ When enabled:
 
 **Note:** When using PicoLume Studio to upload, the app automatically ejects the USB drive on Windows for maximum reliability. The receiver performs proper filesystem cleanup before rebooting to ensure the new show file is read correctly.
 
-## Show File Format (V3 and V4)
+## Show File Format (V3, V4 and V5)
 
-This development branch accepts whole-strip v3 shows and segmented v4 shows. Every receiver in a v4 show must support v4, including receivers that only play whole-strip effects. The remote still reads the optional 32-byte CUE1 trailer. The total limit is 512 event records.
+This development branch accepts whole-strip v3 shows, segmented v4 shows and keyframed v5 shows. Every receiver must support the version of the entire file. The remote still reads the optional 32-byte CUE1 trailer. The total limit is 512 event records.
 
 ### Header (16 bytes)
 
 | Offset | Size | Field                         |
 | ------ | ---- | ----------------------------- |
 | 0      | 4    | Magic (`0x5049434F` = "PICO") |
-| 4      | 2    | Version (3 or 4)              |
+| 4      | 2    | Version (3, 4 or 5)              |
 | 6      | 2    | Event count                   |
-| 8      | 8    | Reserved                      |
+| 8      | 2    | V5 keyframe count, otherwise reserved |
+| 10     | 6    | Reserved                      |
 
 ### PropConfig LUT (1792 bytes)
 
@@ -104,7 +105,7 @@ This development branch accepts whole-strip v3 shows and segmented v4 shows. Eve
 | 4      | 1    | Brightness    | 0-255                                     |
 | 5      | 3    | Reserved      |                                           |
 
-### Event Structure (48 bytes in v3, 52 in v4)
+### Event Structure (48 bytes in v3, 52 in v4 and v5)
 
 | Offset | Size | Field                  |
 | ------ | ---- | ---------------------- |
@@ -117,10 +118,18 @@ This development branch accepts whole-strip v3 shows and segmented v4 shows. Eve
 | 12     | 4    | Color (0xRRGGBB)       |
 | 16     | 4    | Color2 (0xRRGGBB)      |
 | 20     | 28   | Target mask (224 bits) |
-| 48     | 2    | V4 only, zero-based LED offset |
-| 50     | 2    | V4 only, LED count |
+| 48     | 2    | V4 and V5, zero-based LED offset |
+| 50     | 2    | V4 and V5, LED count |
 
 All integers use little-endian encoding. A zero offset and count mean whole strip. A segmented step forms a contiguous group with identical start, duration and target mask. The first offset is zero. Each part starts immediately after the previous part and the group covers exactly the configured strip length. Receivers reject incomplete or overlapping ranges for their prop. The first active group wins, each effect uses local LED coordinates, and the strip refreshes once after the complete group.
+
+### V5 keyframe table
+
+After the last event, before any CUE1 trailer, read up to 1,024 ten-byte records. Each contains a little-endian 16-bit event index followed by eight bytes for time percent, brightness percent, red, green, blue, speed × 50, width percent and outgoing curve. Curves 0 through 4 are linear, smooth, ease in, ease out and hold.
+
+Records are sorted by zero-based event index and increasing time. An animated event needs 2 to 16 keys from 0% to 100%. Speed is integrated over the elapsed portion of the event so seeking and continuous playback use the same phase. Keyframe brightness scales RGBW before the prop brightness cap. The route drawing and names remain in the Studio project.
+
+To run the host checks from the firmware repository, compile `g++ -std=c++17 tests/keyframes.cpp -o keyframes-test` and run the resulting program. The tests exercise keyframe loading and interpolation without connected hardware.
 
 ## LED Effects
 
@@ -175,4 +184,4 @@ The receiver includes several features to ensure reliable show file uploads:
 
 ## Version
 
-Development branch based on v0.2.0, with support for v3 and v4 shows.
+Development branch based on v0.2.0, with support for v3, v4 and v5 shows.

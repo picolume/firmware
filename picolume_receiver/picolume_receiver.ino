@@ -3,7 +3,7 @@
  * @brief PicoLume Receiver
  * @version 0.2.0
  *
- * Binary formats V3 and V4 (segmented effects)
+ * Binary formats V3, V4 (segmented effects) and V5 (keyframes)
  * - Per-prop LED count, type, color order, and brightness cap
  * - 8 bytes per prop × 224 props = 1792 byte LUT
  */
@@ -18,6 +18,7 @@
 #include <FatFS.h>
 #include <FatFSUSB.h>
 #include "hardware/watchdog.h"
+#include "Keyframes.h"
 
 // Forward declarations (required for Arduino's auto-prototype generator)
 struct ShowHeader;
@@ -349,6 +350,7 @@ void showBootStatus(const __FlashStringHelper *line1, const __FlashStringHelper 
 
 // ====================== SHOW DATA ============================
 ShowEvent showSchedule[MAX_EVENTS];
+AnimationTable<MAX_EVENTS> animations;
 int scheduledIndex = -1;
 // This prop's hardware configuration (from V3 LUT, or defaults for V1/V2)
 PropConfig myConfig = {
@@ -395,8 +397,8 @@ uint32_t currentEffectStart = 0;
 uint32_t currentEffectDuration = 0;
 uint32_t currentEffectColor = 0;
 uint32_t currentEffectColor2 = 0;
-uint8_t currentEffectSpeed = 0;        // Raw byte 0-255
-uint8_t currentEffectWidth = 0;        // Raw byte 0-255
+float currentEffectSpeed = 0; // Units of 1/50, interpolated for animations
+float currentEffectWidth = 0; // Units of 1/255
 uint8_t currentEffectFlags = 0;        // bit 0 = reverse direction
 uint8_t lastRenderedEffectType = 0xFF; // Used to detect OFF transitions reliably
 
@@ -554,17 +556,18 @@ bool loadShowFromFlash()
         return false;
     }
 
-    if ((header.version != 3 && header.version != 4) || header.eventCount > MAX_EVENTS)
+    if (header.version < 3 || header.version > 5 || header.eventCount > MAX_EVENTS)
     {
         Serial.print(F("Unsupported version: "));
         Serial.print(header.version);
-        Serial.println(F(" (requires V3 or V4, at most 512 events)"));
+        Serial.println(F(" (requires V3 through V5, at most 512 events)"));
         f.close();
         return false;
     }
 
     size_t minimumShowSize = sizeof(ShowHeader) + (SHOW_TOTAL_PROPS * sizeof(PropConfig));
-    const size_t recordSize = header.version == 4 ? sizeof(ShowEvent) : V3_EVENT_SIZE;
+    const size_t recordSize = header.version >= 4 ? sizeof(ShowEvent) : V3_EVENT_SIZE;
+    const uint16_t keyCount = header.version == 5 ? (header.reserved[0] | (header.reserved[1] << 8)) : 0;
     size_t expectedEventBytes = (size_t)header.eventCount * recordSize;
     size_t fileSize = f.size();
     if (fileSize < minimumShowSize || fileSize < (minimumShowSize + expectedEventBytes))
@@ -750,7 +753,7 @@ bool loadShowFromFlash()
         }
     }
 
-    if (nextOffset)
+    if (nextOffset || !animations.load(f, keyCount, header.eventCount))
     {
         f.close();
         return false;
@@ -1449,12 +1452,22 @@ void checkSchedule()
 struct PixelRange
 {
     uint16_t offset, count;
+    uint8_t brightness;
+    uint32_t scale(uint32_t color) const
+    {
+        if (brightness == 100 || !color) return color;
+        // Scale RGB and the optional white channel before the hardware cap.
+        uint32_t result = 0;
+        for (int shift = 0; shift <= 24; shift += 8)
+            result |= ((((color >> shift) & 255u) * brightness + 50u) / 100u) << shift;
+        return result;
+    }
     uint16_t numPixels() const { return count; }
-    void fill(uint32_t color) const { strip.fill(color, offset, count); }
+    void fill(uint32_t color) const { strip.fill(scale(color), offset, count); }
     void clear() const { fill(0); }
     void setPixelColor(uint16_t i, uint32_t color) const
     {
-        if (i < count) strip.setPixelColor(offset + i, color);
+        if (i < count) strip.setPixelColor(offset + i, scale(color));
     }
 };
 PixelRange pixels;
@@ -1494,11 +1507,8 @@ void renderStrobe(uint32_t localTime, uint32_t color)
 void renderRainbowChaseShow(uint32_t localTime)
 {
     float speed = (currentEffectSpeed == 0) ? 1.0f : (float)currentEffectSpeed / 50.0f;
-    uint32_t period = (uint32_t)(2000.0f / speed);
-    if (period == 0)
-        period = 1;
-
-    uint16_t hueOffset = (localTime * 65536) / period;
+    float cycles = localTime * speed / 2000.0f;
+    uint16_t hueOffset = (uint16_t)((cycles - floorf(cycles)) * 65536.0f);
     for (int i = 0; i < pixels.numPixels(); i++)
     {
         int pixelHue = hueOffset + (i * 65536L / pixels.numPixels());
@@ -1785,7 +1795,16 @@ void renderFrame()
         const ShowEvent &e = showSchedule[i];
         if (i != scheduledIndex && !e.offset) break;
         selectEffect(e);
-        pixels = { e.offset, e.count ? e.count : numLeds };
+        pixels = { e.offset, e.count ? e.count : numLeds, 100 };
+        if (animations.size[i])
+        {
+            const float at = 100.0f * (currentShowTime - e.startTime) / e.duration;
+            const auto sample = sampleKeys(animations.keys + animations.start[i], animations.size[i], at);
+            currentEffectColor = sample.rgb;
+            currentEffectSpeed = sample.speed;
+            currentEffectWidth = sample.width;
+            pixels.brightness = sample.brightness;
+        }
         renderRange();
         if (!e.count || e.offset + e.count == numLeds) break;
     }
