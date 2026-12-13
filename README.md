@@ -15,7 +15,7 @@ The remote sends continuous timing information, and receivers use this to play b
 
 ```
 firmware/
-├── picolume_receiver/    # Current receiver firmware (v0.1.0)
+├── picolume_receiver/    # Current receiver firmware (v0.3.0)
 ├── picolume_remote/      # Current remote firmware (v0.1.0)
 └── Archived/             # Legacy prototype firmware
 ```
@@ -28,8 +28,8 @@ Wireless LED prop receiver for synchronized light shows.
 
 - Raspberry Pi Pico (RP2040) based
 - Receives encrypted RF timecode at 915 MHz
-- Supports up to 224 unique prop IDs
-- USB mass storage mode for show file upload
+- V5 show files support 224 addresses. The on-device selector uses IDs 1–20.
+- USB upload mode with firmware identification and short per-part light tests
 - 17 built-in LED effects
 - OLED status display
 

@@ -1,9 +1,9 @@
 /**
  * @file picolume_receiver.ino
  * @brief PicoLume Receiver
- * @version 0.2.0
+ * @version 0.3.0
  *
- * Binary formats V3, V4 (segmented effects) and V5 (keyframes)
+ * Show format V5 with segments and keyframes
  * - Per-prop LED count, type, color order, and brightness cap
  * - 8 bytes per prop × 224 props = 1792 byte LUT
  */
@@ -19,6 +19,8 @@
 #include <FatFSUSB.h>
 #include "hardware/watchdog.h"
 #include "Keyframes.h"
+#include "LightTest.h"
+#include <pico/unique_id.h>
 
 // Forward declarations (required for Arduino's auto-prototype generator)
 struct ShowHeader;
@@ -221,21 +223,22 @@ struct __attribute__((packed)) ShowEvent
     uint32_t color;
     uint32_t color2;
     uint32_t targetMask[MASK_ARRAY_SIZE];
-    uint16_t offset; // v4 only, zero-based strip offset
-    uint16_t count;  // v4 only, zero for a whole strip
+    uint16_t offset; // zero-based strip offset
+    uint16_t count;  // zero for a whole strip
 };
-static_assert(sizeof(ShowEvent) == 52, "Unexpected v4 event layout");
-constexpr size_t V3_EVENT_SIZE = 48;
+static_assert(sizeof(ShowEvent) == 52, "Unexpected v5 event layout");
+
 
 struct __attribute__((packed)) ShowHeader
 {
     uint32_t magic;
     uint16_t version;
     uint16_t eventCount;
-    uint8_t reserved[8]; // Reserved bytes (formerly legacy ledCount/brightness)
+    uint16_t keyCount;
+    uint8_t reserved[6];
 };
 
-// PropConfig - V3 per-prop configuration (8 bytes each, 224 entries = 1792 bytes)
+// PropConfig - V5 configuration (8 bytes each, 224 entries = 1792 bytes)
 struct __attribute__((packed)) PropConfig
 {
     uint16_t ledCount;     // Number of LEDs for this prop
@@ -352,7 +355,7 @@ void showBootStatus(const __FlashStringHelper *line1, const __FlashStringHelper 
 ShowEvent showSchedule[MAX_EVENTS];
 AnimationTable<MAX_EVENTS> animations;
 int scheduledIndex = -1;
-// This prop's hardware configuration (from V3 LUT, or defaults for V1/V2)
+// This prop's hardware configuration (from the v5 lookup table)
 PropConfig myConfig = {
     DEFAULT_NUM_LEDS,   // ledCount
     LED_WS2812B,        // ledType
@@ -556,18 +559,18 @@ bool loadShowFromFlash()
         return false;
     }
 
-    if (header.version < 3 || header.version > 5 || header.eventCount > MAX_EVENTS)
+    if (header.version != 5 || header.eventCount > MAX_EVENTS)
     {
         Serial.print(F("Unsupported version: "));
         Serial.print(header.version);
-        Serial.println(F(" (requires V3 through V5, at most 512 events)"));
+        Serial.println(F(" (requires V5, at most 512 events)"));
         f.close();
         return false;
     }
 
     size_t minimumShowSize = sizeof(ShowHeader) + (SHOW_TOTAL_PROPS * sizeof(PropConfig));
-    const size_t recordSize = header.version >= 4 ? sizeof(ShowEvent) : V3_EVENT_SIZE;
-    const uint16_t keyCount = header.version == 5 ? (header.reserved[0] | (header.reserved[1] << 8)) : 0;
+    const size_t recordSize = sizeof(ShowEvent);
+    const uint16_t keyCount = header.keyCount;
     size_t expectedEventBytes = (size_t)header.eventCount * recordSize;
     size_t fileSize = f.size();
     if (fileSize < minimumShowSize || fileSize < (minimumShowSize + expectedEventBytes))
@@ -581,7 +584,7 @@ bool loadShowFromFlash()
         return false;
     }
 
-    // V3: PropConfig LUT (8 bytes per prop = 1792 bytes total)
+    // V5 LUT (8 bytes per prop = 1792 bytes total)
     // Seek to our prop's PropConfig entry (propID is 1-based)
     size_t propConfigOffset = sizeof(ShowHeader) + (propID - 1) * sizeof(PropConfig);
     DEBUG_PRINT(F("Seeking to PropConfig at offset: "));
@@ -701,7 +704,7 @@ bool loadShowFromFlash()
     for (int i = 0; i < header.eventCount; i++)
     {
         ShowEvent &e = showSchedule[i];
-        e.offset = e.count = 0; // Also reset when a v3 file replaces a v4 file.
+
         if (f.read((uint8_t *)&e, recordSize) != recordSize)
         {
             DEBUG_PRINT(F("Failed to read event "));
@@ -1082,7 +1085,28 @@ void runUSBMode()
             idx.close();
         }
     }
+    // Write identity before giving the mounted volume to the host.
+    char board[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];
+    pico_get_unique_board_id_string(board, sizeof(board));
+    File info = FatFS.open("/PICOLUME.TXT", "w");
+    if (info) {
+        info.printf("source=device\nprop=%u\nfirmware=0.3.0\nformat=5\nboard=%s\n", unsigned(propID), board);
+        info.close();
+    }
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.print(F("USB v5   Prop #"));
+    display.println(propID);
+    display.println(F("Firmware 0.3.0"));
+    display.println(board);
+    display.display();
     FatFSUSB.begin();
+    char command[96];
+    size_t used = 0;
+    bool overflow = false;
+    LightTest test{};
+    uint32_t started = 0, lastFrame = 0;
 
     Serial.println(F("USB Mass Storage mode active"));
     bool ledState = false;
@@ -1090,7 +1114,20 @@ void runUSBMode()
 
     while (true)
     {
-        if (millis() - lastBlink > 500)
+        if (test.pattern && millis() - started >= LightTest::duration) {
+            test.pattern = 0;
+            strip.clear();
+            strip.show();
+        }
+        if (test.pattern && millis() - lastFrame >= 32) {
+            lastFrame = millis();
+            strip.clear();
+            const uint32_t color = makeColorFromPacked(test.rgb);
+            for (unsigned i = 0; i < test.count; ++i)
+                if (test.lit(i, lastFrame - started)) strip.setPixelColor(test.offset + i, color);
+            strip.show();
+        }
+        if (!test.pattern && millis() - lastBlink > 500)
         {
             ledState = !ledState;
             strip.setPixelColor(0, ledState ? strip.Color(0, 0, 50) : 0);
@@ -1098,10 +1135,34 @@ void runUSBMode()
             lastBlink = millis();
         }
 
-        if (Serial.available())
+        for (unsigned n = 0; n < 96 && Serial.available(); ++n)
         {
             char c = Serial.read();
-            if (c == 'r' || c == 'R')
+            if (c == '\n') {
+                command[used] = 0;
+                LightTest next{};
+                if (!overflow && next.parse(command, board, propID)) {
+                    strip.clear();
+                    strip.show();
+                    if (next.pattern) {
+                        isRGBW = next.type == LED_SK6812_RGBW;
+                        strip.updateType(getNeoPixelType(next.type, next.order));
+                        strip.updateLength(next.total);
+                        strip.setBrightness(next.cap < 24 ? next.cap : 24);
+                    }
+                    if (!next.pattern || strip.numPixels() == next.total) {
+                        test = next;
+                        started = millis();
+                        Serial.printf("OK5 %s %u %u\n", board, unsigned(propID), test.pattern);
+                    } else {
+                        test.pattern = 0;
+                        Serial.println(F("ERR5"));
+                    }
+                }
+                used = 0;
+                overflow = false;
+            }
+            else if (!used && !overflow && (c == 'r' || c == 'R'))
             {
                 display.clearDisplay();
                 display.setTextSize(1);
@@ -1131,6 +1192,10 @@ void runUSBMode()
                 watchdog_reboot(0, 0, 100);
                 while (true)
                     ;
+            }
+            else if (c != '\r') {
+                if (used + 1 < sizeof(command)) command[used++] = c;
+                else overflow = true;
             }
         }
 
@@ -1905,7 +1970,7 @@ void setup()
 
     Serial.println();
     Serial.println(F("========================================"));
-    Serial.println(F("  PicoLume Receiver v0.2.0 (V3 format)"));
+    Serial.println(F("  PicoLume Receiver v0.3.0 (V5)"));
     Serial.println(F("========================================"));
 #endif
 

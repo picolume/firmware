@@ -26,7 +26,7 @@ Wireless LED prop receiver for synchronized light shows. Receives timecode from 
 
 - Receives encrypted RF timecode at 915 MHz
 - Supports up to 224 unique prop IDs
-- Per-prop configuration: LED count, type, color order, brightness cap (V3 format)
+- Per-prop configuration: LED count, type, color order, brightness cap (V5 format)
 - Supports 6 LED chipsets and 6 color orders
 - USB mass storage mode for show file upload
 - 17 built-in LED effects
@@ -79,18 +79,24 @@ When enabled:
 
 **Note:** When using PicoLume Studio to upload, the app automatically ejects the USB drive on Windows for maximum reliability. The receiver performs proper filesystem cleanup before rebooting to ensure the new show file is read correctly.
 
-## Show File Format (V3, V4 and V5)
+## USB receiver management
 
-This development branch accepts whole-strip v3 shows, segmented v4 shows and keyframed v5 shows. Every receiver must support the version of the entire file. The remote still reads the optional 32-byte CUE1 trailer. The total limit is 512 event records.
+Studio can bundle this sketch for a Pico RP2040 with 2 MB flash and 1 MB filesystem using its build-receiver.ps1 script. Update a single receiver in BOOTSEL mode. Confirm the physical board first. BOOTSEL alone cannot distinguish another Pico or remote. Reconnect holding CONFIG and check for firmware 0.3.0 and format 5.
+
+Before exposing the drive, the receiver writes PICOLUME.TXT with its EEPROM prop ID, board serial, firmware and format. In CONFIG mode Studio can match the USB serial number and address a temporary test to one board and prop. Test patterns include endpoints, a chase and evenly spaced pixels. Tests expire after five seconds and leave show.bin unchanged. Build tests/light_test.cpp with a C++17 compiler for the host protocol checks.
+
+## Show file format V5
+
+Receiver 0.3.0 accepts only v5. Re-export older shows from .lum projects. The remote still reads the optional 32-byte CUE1 trailer. The total limit is 512 event records.
 
 ### Header (16 bytes)
 
 | Offset | Size | Field                         |
 | ------ | ---- | ----------------------------- |
 | 0      | 4    | Magic (`0x5049434F` = "PICO") |
-| 4      | 2    | Version (3, 4 or 5)              |
+| 4      | 2    | Version (5)              |
 | 6      | 2    | Event count                   |
-| 8      | 2    | V5 keyframe count, otherwise reserved |
+| 8      | 2    | Keyframe count |
 | 10     | 6    | Reserved                      |
 
 ### PropConfig LUT (1792 bytes)
@@ -105,7 +111,7 @@ This development branch accepts whole-strip v3 shows, segmented v4 shows and key
 | 4      | 1    | Brightness    | 0-255                                     |
 | 5      | 3    | Reserved      |                                           |
 
-### Event Structure (48 bytes in v3, 52 in v4 and v5)
+### Event Structure (52 bytes)
 
 | Offset | Size | Field                  |
 | ------ | ---- | ---------------------- |
@@ -118,8 +124,8 @@ This development branch accepts whole-strip v3 shows, segmented v4 shows and key
 | 12     | 4    | Color (0xRRGGBB)       |
 | 16     | 4    | Color2 (0xRRGGBB)      |
 | 20     | 28   | Target mask (224 bits) |
-| 48     | 2    | V4 and V5, zero-based LED offset |
-| 50     | 2    | V4 and V5, LED count |
+| 48     | 2    | zero-based LED offset |
+| 50     | 2    | LED count |
 
 All integers use little-endian encoding. A zero offset and count mean whole strip. A segmented step forms a contiguous group with identical start, duration and target mask. The first offset is zero. Each part starts immediately after the previous part and the group covers exactly the configured strip length. Receivers reject incomplete or overlapping ranges for their prop. The first active group wins, each effect uses local LED coordinates, and the strip refreshes once after the complete group.
 
@@ -184,4 +190,4 @@ The receiver includes several features to ensure reliable show file uploads:
 
 ## Version
 
-Development branch based on v0.2.0, with support for v3, v4 and v5 shows.
+Receiver 0.3.0 · v5 shows.
