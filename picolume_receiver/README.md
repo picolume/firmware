@@ -79,14 +79,16 @@ When enabled:
 
 **Note:** When using PicoLume Studio to upload, the app automatically ejects the USB drive on Windows for maximum reliability. The receiver performs proper filesystem cleanup before rebooting to ensure the new show file is read correctly.
 
-## Show File Format (V3)
+## Show File Format (V3 and V4)
+
+This development branch accepts whole-strip v3 shows and segmented v4 shows. Every receiver in a v4 show must support v4, including receivers that only play whole-strip effects. The remote still reads the optional 32-byte CUE1 trailer. The total limit is 512 event records.
 
 ### Header (16 bytes)
 
 | Offset | Size | Field                         |
 | ------ | ---- | ----------------------------- |
 | 0      | 4    | Magic (`0x5049434F` = "PICO") |
-| 4      | 2    | Version (3)                   |
+| 4      | 2    | Version (3 or 4)              |
 | 6      | 2    | Event count                   |
 | 8      | 8    | Reserved                      |
 
@@ -96,23 +98,29 @@ When enabled:
 
 | Offset | Size | Field         | Values                                    |
 | ------ | ---- | ------------- | ----------------------------------------- |
-| 0      | 2    | LED count     | 1-1000                                    |
+| 0      | 2    | LED count     | 1-4096                                    |
 | 2      | 1    | LED type      | 0=WS2812B, 1=SK6812, 2=SK6812_RGBW, 3=WS2811, 4=WS2813, 5=WS2815 |
 | 3      | 1    | Color order   | 0=GRB, 1=RGB, 2=BRG, 3=RBG, 4=GBR, 5=BGR  |
 | 4      | 1    | Brightness    | 0-255                                     |
 | 5      | 3    | Reserved      |                                           |
 
-### Event Structure (48 bytes each)
+### Event Structure (48 bytes in v3, 52 in v4)
 
 | Offset | Size | Field                  |
 | ------ | ---- | ---------------------- |
 | 0      | 4    | Start time (ms)        |
 | 4      | 4    | Duration (ms)          |
 | 8      | 1    | Effect type            |
-| 9      | 3    | Padding                |
+| 9      | 1    | Speed × 50             |
+| 10     | 1    | Width × 255            |
+| 11     | 1    | Flags (bit 0 reverses direction) |
 | 12     | 4    | Color (0xRRGGBB)       |
 | 16     | 4    | Color2 (0xRRGGBB)      |
 | 20     | 28   | Target mask (224 bits) |
+| 48     | 2    | V4 only, zero-based LED offset |
+| 50     | 2    | V4 only, LED count |
+
+All integers use little-endian encoding. A zero offset and count mean whole strip. A segmented step forms a contiguous group with identical start, duration and target mask. The first offset is zero. Each part starts immediately after the previous part and the group covers exactly the configured strip length. Receivers reject incomplete or overlapping ranges for their prop. The first active group wins, each effect uses local LED coordinates, and the strip refreshes once after the complete group.
 
 ## LED Effects
 
@@ -167,4 +175,4 @@ The receiver includes several features to ensure reliable show file uploads:
 
 ## Version
 
-v0.2.0 - Binary Format V3 with per-prop LED type, color order, and brightness
+Development branch based on v0.2.0, with support for v3 and v4 shows.

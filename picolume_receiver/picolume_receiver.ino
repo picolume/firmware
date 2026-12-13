@@ -3,7 +3,7 @@
  * @brief PicoLume Receiver
  * @version 0.2.0
  *
- * Binary Format V3 (PropConfig LUT):
+ * Binary formats V3 and V4 (segmented effects)
  * - Per-prop LED count, type, color order, and brightness cap
  * - 8 bytes per prop × 224 props = 1792 byte LUT
  */
@@ -22,6 +22,7 @@
 // Forward declarations (required for Arduino's auto-prototype generator)
 struct ShowHeader;
 struct PropConfig;
+struct ShowEvent;
 void updateDisplay();
 void showBootStatus(const __FlashStringHelper *line1, const __FlashStringHelper *line2 = nullptr, int value = -1);
 
@@ -219,7 +220,11 @@ struct __attribute__((packed)) ShowEvent
     uint32_t color;
     uint32_t color2;
     uint32_t targetMask[MASK_ARRAY_SIZE];
+    uint16_t offset; // v4 only, zero-based strip offset
+    uint16_t count;  // v4 only, zero for a whole strip
 };
+static_assert(sizeof(ShowEvent) == 52, "Unexpected v4 event layout");
+constexpr size_t V3_EVENT_SIZE = 48;
 
 struct __attribute__((packed)) ShowHeader
 {
@@ -344,6 +349,7 @@ void showBootStatus(const __FlashStringHelper *line1, const __FlashStringHelper 
 
 // ====================== SHOW DATA ============================
 ShowEvent showSchedule[MAX_EVENTS];
+int scheduledIndex = -1;
 // This prop's hardware configuration (from V3 LUT, or defaults for V1/V2)
 PropConfig myConfig = {
     DEFAULT_NUM_LEDS,   // ledCount
@@ -548,18 +554,18 @@ bool loadShowFromFlash()
         return false;
     }
 
-    // --- VERSION HANDLING (V3 only) ---
-    if (header.version != 3)
+    if ((header.version != 3 && header.version != 4) || header.eventCount > MAX_EVENTS)
     {
         Serial.print(F("Unsupported version: "));
         Serial.print(header.version);
-        Serial.println(F(" (requires V3)"));
+        Serial.println(F(" (requires V3 or V4, at most 512 events)"));
         f.close();
         return false;
     }
 
     size_t minimumShowSize = sizeof(ShowHeader) + (SHOW_TOTAL_PROPS * sizeof(PropConfig));
-    size_t expectedEventBytes = (size_t)header.eventCount * sizeof(ShowEvent);
+    const size_t recordSize = header.version == 4 ? sizeof(ShowEvent) : V3_EVENT_SIZE;
+    size_t expectedEventBytes = (size_t)header.eventCount * recordSize;
     size_t fileSize = f.size();
     if (fileSize < minimumShowSize || fileSize < (minimumShowSize + expectedEventBytes))
     {
@@ -665,7 +671,8 @@ bool loadShowFromFlash()
     DEBUG_PRINT(myConfig.colorOrder);
     DEBUG_PRINT(F(" Cap="));
     DEBUG_PRINTLN(myConfig.brightnessCap);
-    showLength = min((int)header.eventCount, MAX_EVENTS);
+    // Never schedule a partially read or invalid group.
+    showLength = 0;
 
     DEBUG_PRINT(F("ID "));
     DEBUG_PRINT(propID);
@@ -686,18 +693,46 @@ bool loadShowFromFlash()
     DEBUG_PRINT(F("] mask=0x"));
     DEBUG_PRINTLN(bitMask);
 
-    for (int i = 0; i < showLength; i++)
+    int first = -1;
+    uint16_t nextOffset = 0;
+    for (int i = 0; i < header.eventCount; i++)
     {
-        if (f.read((uint8_t *)&showSchedule[i], sizeof(ShowEvent)) != sizeof(ShowEvent))
+        ShowEvent &e = showSchedule[i];
+        e.offset = e.count = 0; // Also reset when a v3 file replaces a v4 file.
+        if (f.read((uint8_t *)&e, recordSize) != recordSize)
         {
             DEBUG_PRINT(F("Failed to read event "));
             DEBUG_PRINTLN(i);
             f.close();
             return false;
         }
-        // Only track end time for events targeting THIS prop
+        // A segmented step is an uninterrupted run covering this prop exactly once.
+        if (first >= 0 && (!e.count || e.startTime != showSchedule[first].startTime ||
+            e.duration != showSchedule[first].duration ||
+            memcmp(e.targetMask, showSchedule[first].targetMask, sizeof(e.targetMask)) != 0))
+        {
+            f.close();
+            return false;
+        }
         if (showSchedule[i].targetMask[bucketIndex] & bitMask)
         {
+            if (e.offset != nextOffset || (uint32_t)e.offset + e.count > numLeds ||
+                !e.duration || e.startTime > UINT32_MAX - e.duration ||
+                (e.count && (!e.effectType || e.effectType == 7 || e.effectType == 8 || e.effectType > CMD_ALTERNATE)))
+            {
+                f.close();
+                return false;
+            }
+            if (e.count)
+            {
+                if (!nextOffset) first = i;
+                nextOffset += e.count;
+                if (nextOffset == numLeds)
+                {
+                    nextOffset = 0;
+                    first = -1;
+                }
+            }
             eventsForThisProp++;
             uint32_t eventEnd = showSchedule[i].startTime + showSchedule[i].duration;
             DEBUG_PRINT(F("  Event "));
@@ -715,6 +750,12 @@ bool loadShowFromFlash()
         }
     }
 
+    if (nextOffset)
+    {
+        f.close();
+        return false;
+    }
+    showLength = header.eventCount;
     DEBUG_PRINT(F("Events targeting prop "));
     DEBUG_PRINT(propID);
     DEBUG_PRINT(F(": "));
@@ -1289,8 +1330,21 @@ void animationRainbowChase()
 }
 
 // ====================== SCHEDULER ============================
+void selectEffect(const ShowEvent &e)
+{
+    currentEffectType = e.effectType;
+    currentEffectStart = e.startTime;
+    currentEffectDuration = e.duration;
+    currentEffectColor = e.color;
+    currentEffectColor2 = e.color2;
+    currentEffectSpeed = e.speed;
+    currentEffectWidth = e.width;
+    currentEffectFlags = e.flags;
+}
+
 void checkSchedule()
 {
+    scheduledIndex = -1;
     if (showLength == 0)
     {
         currentEffectType = CMD_OFF;
@@ -1309,14 +1363,8 @@ void checkSchedule()
         {
             if (e->targetMask[bucketIndex] & bitMask)
             {
-                currentEffectType = e->effectType;
-                currentEffectStart = e->startTime;
-                currentEffectDuration = e->duration;
-                currentEffectColor = e->color;
-                currentEffectColor2 = e->color2;
-                currentEffectSpeed = e->speed;
-                currentEffectWidth = e->width;
-                currentEffectFlags = e->flags;
+                scheduledIndex = i;
+                selectEffect(*e);
                 selectedIndex = (int16_t)i;
                 eventFound = true;
                 lastActiveAnimationTime = millis();
@@ -1396,9 +1444,24 @@ void checkSchedule()
 }
 
 // ====================== EFFECT RENDERERS =====================
+// One NeoPixel buffer, one show() after all ranges. A renderer can clear
+// its own range without erasing the pixels already drawn for another part.
+struct PixelRange
+{
+    uint16_t offset, count;
+    uint16_t numPixels() const { return count; }
+    void fill(uint32_t color) const { strip.fill(color, offset, count); }
+    void clear() const { fill(0); }
+    void setPixelColor(uint16_t i, uint32_t color) const
+    {
+        if (i < count) strip.setPixelColor(offset + i, color);
+    }
+};
+PixelRange pixels;
+
 void renderSolid(uint32_t color)
 {
-    strip.fill(color);
+    pixels.fill(color);
     markDirty();
 }
 
@@ -1406,11 +1469,11 @@ void renderCameraFlash(uint32_t localTime, uint32_t color)
 {
     if (localTime % 500 < 50)
     {
-        strip.fill(makeColor(255, 255, 255));
+        pixels.fill(makeColor(255, 255, 255));
     }
     else
     {
-        strip.clear();
+        pixels.clear();
     }
     markDirty();
 }
@@ -1419,11 +1482,11 @@ void renderStrobe(uint32_t localTime, uint32_t color)
 {
     if ((localTime / 33) % 2 == 0)
     {
-        strip.fill(color);
+        pixels.fill(color);
     }
     else
     {
-        strip.clear();
+        pixels.clear();
     }
     markDirty();
 }
@@ -1436,20 +1499,20 @@ void renderRainbowChaseShow(uint32_t localTime)
         period = 1;
 
     uint16_t hueOffset = (localTime * 65536) / period;
-    for (int i = 0; i < strip.numPixels(); i++)
+    for (int i = 0; i < pixels.numPixels(); i++)
     {
-        int pixelHue = hueOffset + (i * 65536L / strip.numPixels());
-        strip.setPixelColor(i, strip.gamma32(strip.ColorHSV(pixelHue)));
+        int pixelHue = hueOffset + (i * 65536L / pixels.numPixels());
+        pixels.setPixelColor(i, strip.gamma32(strip.ColorHSV(pixelHue)));
     }
     markDirty();
 }
 
 void renderRainbowHold()
 {
-    for (int i = 0; i < strip.numPixels(); i++)
+    for (int i = 0; i < pixels.numPixels(); i++)
     {
-        int pixelHue = (i * 65536L / strip.numPixels());
-        strip.setPixelColor(i, strip.gamma32(strip.ColorHSV(pixelHue)));
+        int pixelHue = (i * 65536L / pixels.numPixels());
+        pixels.setPixelColor(i, strip.gamma32(strip.ColorHSV(pixelHue)));
     }
     markDirty();
 }
@@ -1459,12 +1522,12 @@ void renderWipe(uint32_t localTime, uint32_t color)
     float progress = (float)localTime / (float)currentEffectDuration;
     if (progress > 1.0)
         progress = 1.0;
-    int litPixels = (int)(progress * strip.numPixels());
-    for (int i = 0; i < strip.numPixels(); i++)
+    int litPixels = (int)(progress * pixels.numPixels());
+    for (int i = 0; i < pixels.numPixels(); i++)
     {
-        bool lit = (currentEffectFlags & 0x01) ? (i >= strip.numPixels() - litPixels)
+        bool lit = (currentEffectFlags & 0x01) ? (i >= pixels.numPixels() - litPixels)
                                                : (i < litPixels);
-        strip.setPixelColor(i, lit ? color : 0);
+        pixels.setPixelColor(i, lit ? color : 0);
     }
     markDirty();
 }
@@ -1478,17 +1541,17 @@ void renderChase(uint32_t localTime, uint32_t color)
     float posInCycle = effectiveTime - floor(effectiveTime);
     if (currentEffectFlags & 0x01) posInCycle = 1.0f - posInCycle;
 
-    int center = posInCycle * strip.numPixels();
-    int width = max(1, (int)(strip.numPixels() * widthRatio));
+    int center = posInCycle * pixels.numPixels();
+    int width = max(1, (int)(pixels.numPixels() * widthRatio));
 
-    strip.clear();
-    for (int i = 0; i < strip.numPixels(); i++)
+    pixels.clear();
+    for (int i = 0; i < pixels.numPixels(); i++)
     {
         // Wrap-around logic for smoother scrolling? Original code didn't wrap.
         // Original: if (abs(i - center) < width)
         if (abs(i - center) < width)
         {
-            strip.setPixelColor(i, color);
+            pixels.setPixelColor(i, color);
         }
     }
     markDirty();
@@ -1499,21 +1562,21 @@ void renderScanner(uint32_t localTime, uint32_t packedRGB)
     float speed = (currentEffectSpeed == 0) ? 2.0f : (float)currentEffectSpeed / 50.0f;
     float t = (float)localTime / 1000.0f * speed;
     float pos = (sin(t) + 1.0f) / 2.0f;
-    int center = pos * (strip.numPixels() - 1);
+    int center = pos * (pixels.numPixels() - 1);
 
     float widthRatio = (currentEffectWidth == 0) ? 0.1f : (float)currentEffectWidth / 255.0f;
     // Scanner "width" acts as the decay distance (original was 5 pixels/units hardcoded)
     // Map 0.0-1.0 width to 1-20 pixels?
     float distLimit = max(2.0f, widthRatio * 50.0f);
 
-    strip.clear();
-    for (int i = 0; i < strip.numPixels(); i++)
+    pixels.clear();
+    for (int i = 0; i < pixels.numPixels(); i++)
     {
         float dist = abs(i - center);
         if (dist < distLimit)
         {
             float dim = 1.0 - (dist / distLimit);
-            strip.setPixelColor(i, dimColor(packedRGB, dim));
+            pixels.setPixelColor(i, dimColor(packedRGB, dim));
         }
     }
     markDirty();
@@ -1526,32 +1589,32 @@ void renderMeteor(uint32_t localTime, uint32_t packedRGB)
     float t = effectiveTime - floor(effectiveTime);
 
     float widthRatio = (currentEffectWidth == 0) ? 0.33f : (float)currentEffectWidth / 255.0f;
-    int tailLen = max(1, (int)(strip.numPixels() * widthRatio));
+    int tailLen = max(1, (int)(pixels.numPixels() * widthRatio));
 
-    strip.clear();
+    pixels.clear();
     if (currentEffectFlags & 0x01)
     {
         // Reversed: head travels right-to-left
-        int head = (strip.numPixels() - 1) - (int)(t * strip.numPixels());
-        for (int i = 0; i < strip.numPixels(); i++)
+        int head = (pixels.numPixels() - 1) - (int)(t * pixels.numPixels());
+        for (int i = 0; i < pixels.numPixels(); i++)
         {
             if (i >= head && i < head + tailLen)
             {
                 float decay = (float)(i - head) / (float)tailLen;
-                strip.setPixelColor(i, dimColor(packedRGB, 1.0 - decay));
+                pixels.setPixelColor(i, dimColor(packedRGB, 1.0 - decay));
             }
         }
     }
     else
     {
         // Normal: head travels left-to-right
-        int head = t * strip.numPixels();
-        for (int i = 0; i < strip.numPixels(); i++)
+        int head = t * pixels.numPixels();
+        for (int i = 0; i < pixels.numPixels(); i++)
         {
             if (i <= head && i > head - tailLen)
             {
                 float decay = (float)(head - i) / (float)tailLen;
-                strip.setPixelColor(i, dimColor(packedRGB, 1.0 - decay));
+                pixels.setPixelColor(i, dimColor(packedRGB, 1.0 - decay));
             }
         }
     }
@@ -1563,7 +1626,7 @@ void renderBreathe(uint32_t localTime, uint32_t packedRGB)
     float speed = (currentEffectSpeed == 0) ? 2.0f : (float)currentEffectSpeed / 50.0f;
     float t = (float)localTime / 1000.0f * speed;
     float b = (sin(t * 3.14159) + 1.0f) / 2.0f;
-    strip.fill(dimColor(packedRGB, b));
+    pixels.fill(dimColor(packedRGB, b));
     markDirty();
 }
 
@@ -1579,20 +1642,20 @@ void renderHeartbeat(uint32_t localTime, uint32_t packedRGB)
     {
         brightness = sin((t - 0.25) * 3.14159 / 0.2) * 0.6;
     }
-    strip.fill(dimColor(packedRGB, brightness));
+    pixels.fill(dimColor(packedRGB, brightness));
     markDirty();
 }
 
 void renderSparkle(uint32_t localTime, uint32_t packedRGB)
 {
-    strip.fill(dimColor(packedRGB, 0.2));
+    pixels.fill(dimColor(packedRGB, 0.2));
     srand(localTime / 50);
     uint32_t sparkleWhite = makeColor(255, 255, 255);
-    for (int i = 0; i < strip.numPixels(); i++)
+    for (int i = 0; i < pixels.numPixels(); i++)
     {
         if ((rand() % 100) > 90)
         {
-            strip.setPixelColor(i, sparkleWhite);
+            pixels.setPixelColor(i, sparkleWhite);
         }
     }
     markDirty();
@@ -1605,7 +1668,7 @@ void renderFire(uint32_t localTime)
     uint32_t fireRed = makeColor(255, 0, 0);
     uint32_t fireYellow = makeColor(255, 255, 0);
     uint32_t fireOrange = makeColor(255, 80, 0);
-    for (int i = 0; i < strip.numPixels(); i++)
+    for (int i = 0; i < pixels.numPixels(); i++)
     {
         int r = rand() % 100;
         uint32_t c = fireRed;
@@ -1617,7 +1680,7 @@ void renderFire(uint32_t localTime)
         {
             c = fireOrange;
         }
-        strip.setPixelColor(i, c);
+        pixels.setPixelColor(i, c);
     }
     markDirty();
 }
@@ -1628,7 +1691,7 @@ void renderEnergy(uint32_t localTime, uint32_t color, uint32_t color2)
     // Note: color/color2 are already RGBW-converted, extract original RGB from event data
     uint8_t r1 = (currentEffectColor >> 16) & 0xFF, g1 = (currentEffectColor >> 8) & 0xFF, b1 = currentEffectColor & 0xFF;
     uint8_t r2 = (currentEffectColor2 >> 16) & 0xFF, g2 = (currentEffectColor2 >> 8) & 0xFF, b2 = currentEffectColor2 & 0xFF;
-    for (int i = 0; i < strip.numPixels(); i++)
+    for (int i = 0; i < pixels.numPixels(); i++)
     {
         float w1 = sin(i * 0.2 + t);
         float w2 = sin(i * 0.3 - t * 1.5);
@@ -1636,7 +1699,7 @@ void renderEnergy(uint32_t localTime, uint32_t color, uint32_t color2)
         uint8_t r = r1 + (r2 - r1) * val;
         uint8_t g = g1 + (g2 - g1) * val;
         uint8_t b = b1 + (b2 - b1) * val;
-        strip.setPixelColor(i, makeColor(r, g, b));
+        pixels.setPixelColor(i, makeColor(r, g, b));
     }
     markDirty();
 }
@@ -1646,20 +1709,20 @@ void renderGlitch(uint32_t localTime, uint32_t color, uint32_t color2)
     srand(localTime / 50);
     if (rand() % 10 > 7)
     {
-        strip.fill(color2);
+        pixels.fill(color2);
     }
     else
     {
-        strip.fill(color);
+        pixels.fill(color);
     }
     markDirty();
 }
 
 void renderAlternate(uint32_t color, uint32_t color2)
 {
-    for (int i = 0; i < strip.numPixels(); i++)
+    for (int i = 0; i < pixels.numPixels(); i++)
     {
-        strip.setPixelColor(i, (i % 2 == 0) ? color : color2);
+        pixels.setPixelColor(i, (i % 2 == 0) ? color : color2);
     }
     markDirty();
 }
@@ -1715,6 +1778,21 @@ void renderFrame()
         return;
     }
 
+    // The scheduler selected the highest priority group. Subsequent groups,
+    // even those with the same start and duration, remain hidden.
+    for (int i = scheduledIndex; i >= 0 && i < showLength; i++)
+    {
+        const ShowEvent &e = showSchedule[i];
+        if (i != scheduledIndex && !e.offset) break;
+        selectEffect(e);
+        pixels = { e.offset, e.count ? e.count : numLeds };
+        renderRange();
+        if (!e.count || e.offset + e.count == numLeds) break;
+    }
+}
+
+void renderRange()
+{
     uint32_t localTime = currentShowTime - currentEffectStart;
     // Convert packed RGB to strip color (handles RGBW conversion if needed)
     uint32_t c = makeColorFromPacked(currentEffectColor);
