@@ -1,7 +1,7 @@
 /**
  * @file picolume_remote.ino
  * @brief PicoLume Master Clock Transmitter
- * @version 0.1.0
+ * @version 0.2.1
  * 
  * Broadcasts timecode to all receivers for synchronized show playback.
  * 
@@ -15,6 +15,8 @@
 #include <RH_RF69.h>
 #include <FatFS.h>
 #include <FatFSUSB.h>
+#include <EEPROM.h>
+#include "OneButton.h"
 
 // ====================== CUSTOMIZATION =======================
 // Other bands: Update these values to match your receivers
@@ -85,6 +87,13 @@ uint8_t activeCue = 0;  // 0 = none, 1-4 = Cue A-D
 uint32_t cueTimes[4] = {CUE_UNUSED, CUE_UNUSED, CUE_UNUSED, CUE_UNUSED};
 bool cuesLoaded = false;
 uint8_t cuesConfigured = 0;  // Count of configured cues (for LCD)
+
+// Remotes with a single button have it on the Cue A pin. The button held at
+// power-up to load a show says which kind this is, and the remote remembers it.
+bool oneButton = false;
+OneButton button;
+#define LAYOUT_ADDRESS 200
+#define LAYOUT_ONE_BUTTON 0xB1
 
 // USB mode flag
 volatile bool usbUnplugged = false;
@@ -158,7 +167,7 @@ void onUSBUnplug(uint32_t data) {
 
 void enterUSBMode() {
     lcd.clear();
-    lcd.print("USB Mode");
+    lcd.print(oneButton ? "USB - 1 button" : "USB Mode");
     lcd.setCursor(0, 1);
     lcd.print("Upload show.bin");
 
@@ -206,7 +215,7 @@ void setup()
     Wire.begin();
     lcd.init();
     lcd.backlight();
-    lcd.print("Master Clock");
+    lcd.print("Remote 0.2.1");
 
     pinMode(LED_BUILTIN, OUTPUT);
     pinMode(CONFIG_STOP_PIN, INPUT_PULLUP);
@@ -216,8 +225,17 @@ void setup()
     pinMode(CUE_C_PIN, INPUT_PULLUP);
     pinMode(CUE_D_PIN, INPUT_PULLUP);
 
-    // Check if CONFIG button is held on boot to enter USB mode
-    if (digitalRead(CONFIG_STOP_PIN) == LOW) {
+    // Hold Config/Stop, or the only button, on boot to enter USB mode
+    EEPROM.begin(256);
+    oneButton = EEPROM.read(LAYOUT_ADDRESS) == LAYOUT_ONE_BUTTON;
+    delay(10); // let the pullups settle
+    if (digitalRead(CONFIG_STOP_PIN) == LOW || digitalRead(CUE_A_PIN) == LOW) {
+        bool one = digitalRead(CONFIG_STOP_PIN) == HIGH;
+        if (one != oneButton) {
+            oneButton = one;
+            EEPROM.write(LAYOUT_ADDRESS, one ? LAYOUT_ONE_BUTTON : 0);
+            EEPROM.commit();
+        }
         enterUSBMode();
         // enterUSBMode() reboots, so we won't reach here
     }
@@ -308,82 +326,94 @@ void loop()
     if (isPlaying)
         masterTime += delta;
 
-    // Control Buttons
-    int stopRead = digitalRead(CONFIG_STOP_PIN);
-    int playRead = digitalRead(PLAY_PAUSE_PIN);
+    // With one button, an Off button on the Cue B pin or the one on the board also stops.
+    bool off = oneButton && (digitalRead(CONFIG_STOP_PIN) == LOW || digitalRead(CUE_B_PIN) == LOW);
+    if (off)
+        button.stop(isPlaying, masterTime, activeCue);
+    // Without cues the cue buttons have nothing to do. Until a show is loaded, the
+    // remote cannot know that it has one button, so this lets that button work.
+    else if (oneButton || cuesConfigured == 0)
+        button.update(digitalRead(CUE_A_PIN) == LOW, now, cueTimes, isPlaying, masterTime, activeCue);
 
-    // Stop button - stops playback and resets to 0
-    if (stopRead == LOW && lastStopState == HIGH && (now - debounceTime > 200))
+    if (!oneButton)
     {
-        isPlaying = false;
-        masterTime = 0;
-        activeCue = 0;
-        debounceTime = now;
-    }
-    lastStopState = stopRead;
+        // Control Buttons
+        int stopRead = digitalRead(CONFIG_STOP_PIN);
+        int playRead = digitalRead(PLAY_PAUSE_PIN);
 
-    // Play/Pause button - toggle play/pause state
-    if (playRead == LOW && lastPlayState == HIGH && (now - debounceTime > 200))
-    {
-        // Simple toggle: if playing, pause; if paused/stopped, play
-        isPlaying = !isPlaying;
-        debounceTime = now;
-    }
-    lastPlayState = playRead;
-
-    // Cue Buttons
-    int cueARead = digitalRead(CUE_A_PIN);
-    int cueBRead = digitalRead(CUE_B_PIN);
-    int cueCRead = digitalRead(CUE_C_PIN);
-    int cueDRead = digitalRead(CUE_D_PIN);
-
-    // Cue A - only act if cue is defined
-    if (cueARead == LOW && lastCueAState == HIGH && (now - debounceTime > 200))
-    {
-        if (cueTimes[0] != CUE_UNUSED) {
-            activeCue = 1;
-            isPlaying = true;
-            masterTime = cueTimes[0];
+        // Stop button - stops playback and resets to 0
+        if (stopRead == LOW && lastStopState == HIGH && (now - debounceTime > 200))
+        {
+            isPlaying = false;
+            masterTime = 0;
+            activeCue = 0;
+            debounceTime = now;
         }
-        debounceTime = now;
-    }
-    lastCueAState = cueARead;
+        lastStopState = stopRead;
 
-    // Cue B - only act if cue is defined
-    if (cueBRead == LOW && lastCueBState == HIGH && (now - debounceTime > 200))
-    {
-        if (cueTimes[1] != CUE_UNUSED) {
-            activeCue = 2;
-            isPlaying = true;
-            masterTime = cueTimes[1];
+        // Play/Pause button - toggle play/pause state
+        if (playRead == LOW && lastPlayState == HIGH && (now - debounceTime > 200))
+        {
+            // Simple toggle: if playing, pause; if paused/stopped, play
+            isPlaying = !isPlaying;
+            debounceTime = now;
         }
-        debounceTime = now;
-    }
-    lastCueBState = cueBRead;
+        lastPlayState = playRead;
 
-    // Cue C - only act if cue is defined
-    if (cueCRead == LOW && lastCueCState == HIGH && (now - debounceTime > 200))
-    {
-        if (cueTimes[2] != CUE_UNUSED) {
-            activeCue = 3;
-            isPlaying = true;
-            masterTime = cueTimes[2];
-        }
-        debounceTime = now;
-    }
-    lastCueCState = cueCRead;
+        // Cue Buttons
+        int cueARead = digitalRead(CUE_A_PIN);
+        int cueBRead = digitalRead(CUE_B_PIN);
+        int cueCRead = digitalRead(CUE_C_PIN);
+        int cueDRead = digitalRead(CUE_D_PIN);
 
-    // Cue D - only act if cue is defined
-    if (cueDRead == LOW && lastCueDState == HIGH && (now - debounceTime > 200))
-    {
-        if (cueTimes[3] != CUE_UNUSED) {
-            activeCue = 4;
-            isPlaying = true;
-            masterTime = cueTimes[3];
+        // Cue A - only act if cue is defined
+        if (cueARead == LOW && lastCueAState == HIGH && (now - debounceTime > 200))
+        {
+            if (cueTimes[0] != CUE_UNUSED) {
+                activeCue = 1;
+                isPlaying = true;
+                masterTime = cueTimes[0];
+            }
+            debounceTime = now;
         }
-        debounceTime = now;
+        lastCueAState = cueARead;
+
+        // Cue B - only act if cue is defined
+        if (cueBRead == LOW && lastCueBState == HIGH && (now - debounceTime > 200))
+        {
+            if (cueTimes[1] != CUE_UNUSED) {
+                activeCue = 2;
+                isPlaying = true;
+                masterTime = cueTimes[1];
+            }
+            debounceTime = now;
+        }
+        lastCueBState = cueBRead;
+
+        // Cue C - only act if cue is defined
+        if (cueCRead == LOW && lastCueCState == HIGH && (now - debounceTime > 200))
+        {
+            if (cueTimes[2] != CUE_UNUSED) {
+                activeCue = 3;
+                isPlaying = true;
+                masterTime = cueTimes[2];
+            }
+            debounceTime = now;
+        }
+        lastCueCState = cueCRead;
+
+        // Cue D - only act if cue is defined
+        if (cueDRead == LOW && lastCueDState == HIGH && (now - debounceTime > 200))
+        {
+            if (cueTimes[3] != CUE_UNUSED) {
+                activeCue = 4;
+                isPlaying = true;
+                masterTime = cueTimes[3];
+            }
+            debounceTime = now;
+        }
+        lastCueDState = cueDRead;
     }
-    lastCueDState = cueDRead;
 
     // Broadcast Timecode (10Hz)
     if (radioInitialized && (now - lastTxTime > 100))
@@ -419,7 +449,7 @@ void loop()
         else
         {
             if (masterTime == 0) {
-                lcd.print("STOPPED         ");
+                lcd.print(cuesConfigured ? "STOPPED         " : "STOPPED  no cues");
             } else {
                 lcd.print("PAUSED          ");
             }
@@ -433,6 +463,20 @@ void loop()
         lcd.print(".");
         lcd.print(ms);
         lcd.print(" s    ");
+        if (oneButton)
+        {
+            // What a press does now, or the cue to wait for
+            uint8_t ready = isPlaying ? button.ready(cueTimes, masterTime) : 0;
+            uint8_t next = isPlaying ? OneButton::next(cueTimes, masterTime) : 0;
+            lcd.setCursor(9, 1);
+            if (ready || next)
+            {
+                lcd.print(ready ? "press " : "next  ");
+                lcd.print((char)('A' + (ready ? ready : next) - 1));
+            }
+            else
+                lcd.print("       ");
+        }
         lastLcd = now;
     }
 }

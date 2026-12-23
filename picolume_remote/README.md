@@ -7,7 +7,7 @@ Master clock transmitter for synchronized LED light shows. Broadcasts timecode t
 - Raspberry Pi Pico (RP2040)
 - RFM69HCW radio module (915 MHz)
 - 16x2 I2C LCD display
-- 6 momentary push buttons (Config/Stop, Play/Pause, Cue A-D)
+- 6 momentary push buttons (Config/Stop, Play/Pause, Cue A-D), or [just one](#remotes-with-one-button)
 
 ## Pin Configuration
 
@@ -78,6 +78,20 @@ Edit these values to match your receivers:
 | Play/Pause  | Toggle between playing and paused               |
 | Cue A-D     | Jump to cue time and start playing              |
 
+### Remotes with one button
+
+The same firmware works with a single button on the Cue A pin (6). To set it up, hold that button while powering on. The remote enters USB mode and remembers that it has one button. Until a show is loaded, the button already starts and stops playback. Holding Config/Stop at power-on instead switches it back to six.
+
+| Button                      | Action                                                        |
+| --------------------------- | ------------------------------------------------------------- |
+| Press while stopped         | Play from the start                                           |
+| Press within 10 s of a cue  | Move the show to that cue. Each cue works once per run.       |
+| Press at any other time     | Nothing, so a bump cannot upset a show                        |
+| Two quick presses           | Move to the next cue from anywhere                            |
+| Hold for 1.5 s while playing | Stop and reset to time 0                                     |
+
+Line 2 also shows `press B` when a press would move to cue B, or `next  B` before that. A second button on the Cue B pin (7) is an Off button. Config/Stop on the board stops too.
+
 ### LCD Display
 
 ```
@@ -89,18 +103,18 @@ States:
 - **CUE X PLAY** - Playing from a cue point (A, B, C, or D)
 - **PLAYING** - Playing from the start (not from a cue)
 - **PAUSED** - Paused mid-show (time > 0)
-- **STOPPED** - Stopped at time 0
+- **STOPPED** - Stopped at time 0. **no cues** means the remote has no show, or a show without cues.
 
 On boot:
 ```
-Line 1: Master Clock
+Line 1: Remote 0.2.1
 Line 2: Cues: 2/4
 ```
 
 ## USB Mode
 
 To upload a new show.bin:
-1. Hold the Config/Stop button while powering on
+1. Hold the Config/Stop button, or the only button, while powering on
 2. LCD shows "USB Mode - Upload show.bin"
 3. Connect USB and copy show.bin to the drive
 4. Disconnect USB - remote reboots and loads new cues
@@ -125,4 +139,4 @@ Total: 11 bytes per packet
 
 ## Version
 
-v0.1.0
+v0.2.1

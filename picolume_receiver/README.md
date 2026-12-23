@@ -87,7 +87,7 @@ Before exposing the drive, the receiver writes PICOLUME.TXT with its EEPROM prop
 
 ## Show file format V5
 
-Receiver 0.3.0 accepts only v5. Re-export older shows from .lum projects. The remote still reads the optional 32-byte CUE1 trailer. The total limit is 512 event records.
+Studio writes this format for shows that use only built-in effects. The remote reads the optional 32-byte CUE1 trailer. The total limit is 512 event records.
 
 ### Header (16 bytes)
 
@@ -136,6 +136,12 @@ After the last event, before any CUE1 trailer, read up to 1,024 ten-byte records
 Records are sorted by zero-based event index and increasing time. An animated event needs 2 to 16 keys from 0% to 100%. Speed is integrated over the elapsed portion of the event so seeking and continuous playback use the same phase. Keyframe brightness scales RGBW before the prop brightness cap. The route drawing and names remain in the Studio project.
 
 To run the host checks from the firmware repository, compile `g++ -std=c++17 tests/keyframes.cpp -o keyframes-test` and run the resulting program. The tests exercise keyframe loading and interpolation without connected hardware.
+
+## Show file format V7
+
+Shows with custom effects, layers, blends, dark lights or parts with their own clocks use this format. Studio picks it when a show needs it. The header, prop table and CUE1 trailer are the same as in V5. `LayeredShow.h` checks and plays the rest, and [Studio's compatibility notes](https://github.com/picolume/studio/blob/main/docs/RECEIVER-COMPATIBILITY.md#format-v7) describe every list in it. The player depends on nothing from Arduino. Studio's `npm run check:receiver` compares it with the preview on a computer.
+
+With USB connected, a serial monitor at 115200 prints one FRAMES line a second while a show plays.
 
 ## LED Effects
 
@@ -190,4 +196,4 @@ The receiver includes several features to ensure reliable show file uploads:
 
 ## Version
 
-Receiver 0.3.0 · v5 shows.
+Receiver 0.4.0 · v5 and v7 shows.

@@ -1,9 +1,10 @@
 /**
  * @file picolume_receiver.ino
  * @brief PicoLume Receiver
- * @version 0.3.0
+ * @version 0.4.0
  *
  * Show format V5 with segments and keyframes
+ * Show format V7 with custom effects, layers and blends (LayeredShow.h)
  * - Per-prop LED count, type, color order, and brightness cap
  * - 8 bytes per prop × 224 props = 1792 byte LUT
  */
@@ -19,6 +20,7 @@
 #include <FatFSUSB.h>
 #include "hardware/watchdog.h"
 #include "Keyframes.h"
+#include "LayeredShow.h"
 #include "LightTest.h"
 #include <pico/unique_id.h>
 
@@ -26,6 +28,7 @@
 struct ShowHeader;
 struct PropConfig;
 struct ShowEvent;
+void noteFrame(uint32_t began);
 void updateDisplay();
 void showBootStatus(const __FlashStringHelper *line1, const __FlashStringHelper *line2 = nullptr, int value = -1);
 
@@ -354,6 +357,8 @@ void showBootStatus(const __FlashStringHelper *line1, const __FlashStringHelper 
 // ====================== SHOW DATA ============================
 ShowEvent showSchedule[MAX_EVENTS];
 AnimationTable<MAX_EVENTS> animations;
+layered::Player layers;
+bool layeredShow = false; // Set by the header of the loaded file
 int scheduledIndex = -1;
 // This prop's hardware configuration (from the v5 lookup table)
 PropConfig myConfig = {
@@ -559,11 +564,17 @@ bool loadShowFromFlash()
         return false;
     }
 
-    if (header.version != 5 || header.eventCount > MAX_EVENTS)
+    // Never fall back to what an earlier file left behind.
+    layers.clear();
+    layeredShow = header.version == layered::VERSION;
+    showLength = 0;
+    showEndTime = 0;
+
+    if ((header.version != 5 && !layeredShow) || header.eventCount > MAX_EVENTS)
     {
         Serial.print(F("Unsupported version: "));
         Serial.print(header.version);
-        Serial.println(F(" (requires V5, at most 512 events)"));
+        Serial.println(F(" (requires V5 or V7, at most 512 events)"));
         f.close();
         return false;
     }
@@ -660,6 +671,21 @@ bool loadShowFromFlash()
 #if DEBUG_MODE
     printShowConfig(header, propID, myConfig);
 #endif
+
+    // The header decides which player loads. A failed load never tries the other one.
+    if (layeredShow)
+    {
+        bool loaded = layers.load(f, propID, numLeds);
+        f.close();
+        if (!loaded)
+        {
+            Serial.println(F("Invalid V7 show.bin"));
+            return false;
+        }
+        showLength = layers.clipCount;
+        showEndTime = layers.endMs;
+        return true;
+    }
 
     // Seek past entire LUT to events section
     if (!f.seek(sizeof(ShowHeader) + SHOW_TOTAL_PROPS * sizeof(PropConfig)))
@@ -1090,15 +1116,15 @@ void runUSBMode()
     pico_get_unique_board_id_string(board, sizeof(board));
     File info = FatFS.open("/PICOLUME.TXT", "w");
     if (info) {
-        info.printf("source=device\nprop=%u\nfirmware=0.3.0\nformat=5\nboard=%s\n", unsigned(propID), board);
+        info.printf("source=device\nprop=%u\nfirmware=0.4.0\nformat=5\nformats=5,7\nboard=%s\n", unsigned(propID), board);
         info.close();
     }
     display.clearDisplay();
     display.setTextSize(1);
     display.setCursor(0, 0);
-    display.print(F("USB v5   Prop #"));
+    display.print(F("USB v5 v7  Prop #"));
     display.println(propID);
-    display.println(F("Firmware 0.3.0"));
+    display.println(F("Firmware 0.4.0"));
     display.println(board);
     display.display();
     FatFSUSB.begin();
@@ -1315,6 +1341,34 @@ void handleSetupMode()
     }
 }
 
+// ====================== FRAME RATE ===========================
+// Shown while a show plays, so a slow design is visible on the prop itself.
+uint16_t framesPerSecond = 0;
+void noteFrame(uint32_t began)
+{
+    static uint32_t frames = 0, drawMost = 0, gapMost = 0, last = 0, since = 0;
+    drawMost = max(drawMost, (uint32_t)(micros() - began));
+    const uint32_t gap = began - last;
+    last = began;
+    // A long gap means that the show was stopped, not a slow frame.
+    if (gap > 1000000)
+    {
+        frames = drawMost = gapMost = 0;
+        since = began;
+        return;
+    }
+    gapMost = max(gapMost, gap);
+    frames++;
+    if (began - since < 1000000) return;
+    framesPerSecond = frames * 1000000ULL / (began - since);
+    if (Serial)
+        Serial.printf("FRAMES v%d t=%lu fps=%u draw_max_us=%lu frame_max_us=%lu free_heap=%d\n", layeredShow ? 7 : 5,
+                      (unsigned long)currentShowTime, framesPerSecond, (unsigned long)drawMost, (unsigned long)gapMost,
+                      rp2040.getFreeHeap());
+    frames = drawMost = gapMost = 0;
+    since = began;
+}
+
 // ====================== DISPLAY UPDATE =======================
 void updateDisplay()
 {
@@ -1351,6 +1405,13 @@ void updateDisplay()
     else
     {
         display.print(F("MODE: READY"));
+    }
+
+    if (isShowPlaying && !inTestMode && showLoaded)
+    {
+        display.setCursor(92, 10);
+        display.print(framesPerSecond);
+        display.print(F("fps"));
     }
 
     display.setCursor(0, 20);
@@ -1518,6 +1579,7 @@ struct PixelRange
 {
     uint16_t offset, count;
     uint8_t brightness;
+    uint32_t *out = nullptr; // Draws into a list instead of the strip
     uint32_t scale(uint32_t color) const
     {
         if (brightness == 100 || !color) return color;
@@ -1528,11 +1590,18 @@ struct PixelRange
         return result;
     }
     uint16_t numPixels() const { return count; }
-    void fill(uint32_t color) const { strip.fill(scale(color), offset, count); }
+    void fill(uint32_t color) const
+    {
+        color = scale(color);
+        if (!out) strip.fill(color, offset, count);
+        else for (uint16_t i = 0; i < count; i++) out[i] = color;
+    }
     void clear() const { fill(0); }
     void setPixelColor(uint16_t i, uint32_t color) const
     {
-        if (i < count) strip.setPixelColor(offset + i, scale(color));
+        if (i >= count) return;
+        if (out) out[i] = scale(color);
+        else strip.setPixelColor(offset + i, scale(color));
     }
 };
 PixelRange pixels;
@@ -1864,15 +1933,73 @@ void renderFrame()
         if (animations.size[i])
         {
             const float at = 100.0f * (currentShowTime - e.startTime) / e.duration;
-            const auto sample = sampleKeys(animations.keys + animations.start[i], animations.size[i], at);
-            currentEffectColor = sample.rgb;
-            currentEffectSpeed = sample.speed;
-            currentEffectWidth = sample.width;
-            pixels.brightness = sample.brightness;
+            selectKeys(animations.keys + animations.start[i], animations.size[i], at);
         }
         renderRange();
         if (!e.count || e.offset + e.count == numLeds) break;
     }
+}
+
+// Applies keyframes to the selected effect at a percentage of its duration.
+void selectKeys(const LightKey *keys, uint8_t count, float at)
+{
+    const auto sample = sampleKeys(keys, count, at);
+    currentEffectColor = sample.rgb;
+    currentEffectSpeed = sample.speed;
+    currentEffectWidth = sample.width;
+    pixels.brightness = sample.brightness;
+}
+
+// The V7 player asks for a V5 effect as a list of RGB colors. White is separated
+// afterwards, once layers and blends are finished.
+void drawNative(const layered::Look &look, const LightKey *keys, uint32_t localMs, uint32_t durationMs,
+                uint16_t count, uint32_t *out)
+{
+    const bool rgbw = isRGBW;
+    isRGBW = false;
+    currentEffectType = look.effect;
+    currentEffectStart = currentShowTime - localMs;
+    currentEffectDuration = durationMs;
+    currentEffectColor = look.color;
+    currentEffectColor2 = look.color2;
+    currentEffectSpeed = look.speed;
+    currentEffectWidth = look.width;
+    currentEffectFlags = look.flags;
+    pixels = {0, count, 100, out};
+    // A blend can keep a look moving after its end. Its last key stays.
+    if (look.keys) selectKeys(keys, look.keys, min(100.0f, 100.0f * localMs / durationMs));
+    renderRange();
+    isRGBW = rgbw;
+}
+
+void renderLayered()
+{
+    const uint32_t *colors = layers.draw(currentShowTime, drawNative);
+    if (!colors)
+    {
+        strip.clear();
+        strip.show();
+        stripIsOff = true;
+        frameDirty = false;
+        lastRenderedEffectType = CMD_OFF;
+        return;
+    }
+    for (uint16_t i = 0; i < numLeds; i++)
+        strip.setPixelColor(i, makeColorFromPacked(colors[i]));
+    lastActiveAnimationTime = millis();
+    lastRenderedEffectType = CMD_SOLID_COLOR;
+    markDirty();
+}
+
+void drawShow()
+{
+    if (layeredShow)
+    {
+        renderLayered();
+        return;
+    }
+    checkSchedule();
+    renderFrame();
 }
 
 void renderRange()
@@ -1970,7 +2097,7 @@ void setup()
 
     Serial.println();
     Serial.println(F("========================================"));
-    Serial.println(F("  PicoLume Receiver v0.3.0 (V5)"));
+    Serial.println(F("  PicoLume Receiver v0.4.0 (V5, V7)"));
     Serial.println(F("========================================"));
 #endif
 
@@ -2154,8 +2281,9 @@ void loop()
         }
         else
         {
-            checkSchedule();
-            renderFrame();
+            const uint32_t began = micros();
+            drawShow();
+            noteFrame(began);
         }
     }
     else
